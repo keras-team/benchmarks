@@ -30,9 +30,17 @@ jobs:
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         with:
+          fetch-depth: 2
           persist-credentials: false
       - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           python-version: "3.12"
       - run: uv venv && uv pip install -e ".[test]"
       - run: uv run --no-sync pytest
+      - name: Validate benchmark results
+        if: github.event_name == 'pull_request'
+        run: |
+          changed_results=$(git diff --name-only HEAD^1 HEAD -- results/)
+          if [[ -n "$changed_results" ]]; then
+            uv run --no-sync python -m keras_benchmarks.validate_results
+          fi
