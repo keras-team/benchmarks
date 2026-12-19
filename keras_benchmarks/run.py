@@ -21,16 +21,21 @@ SUPPORTED_WORKLOADS = ("inference",)
 def run_benchmark_subprocess(
     workload: str,
     backend: str,
-    model: str,
+    model: str | None,
     compile_mode: str,
     precision: str,
-    batch_size: int,
+    batch_size: int | None,
     num_warmup_runs: int,
     num_repeats: int,
     source: str,
     results_dir: str,
     steps_per_repeat: int | None = None,
     min_repeat_ms: float = 200.0,
+    distribution: str | None = None,
+    num_devices: int | None = None,
+    preset: str | None = None,
+    prompt_len: int | None = None,
+    decode_len: int | None = None,
 ) -> None:
     if workload not in SUPPORTED_WORKLOADS:
         raise ValueError(
@@ -42,6 +47,10 @@ def run_benchmark_subprocess(
             f"Unsupported backend '{backend}'. "
             f"Choose from: {', '.join(SUPPORTED_BACKENDS)}."
         )
+    if preset is not None and model is not None:
+        raise ValueError("Cannot specify both model and preset.")
+    if preset is not None and distribution is not None:
+        raise ValueError("distribution is not supported yet with preset.")
 
     env = os.environ.copy()
     env["KERAS_BACKEND"] = backend
@@ -50,14 +59,24 @@ def run_benchmark_subprocess(
         sys.executable,
         "-m",
         f"keras_benchmarks.workloads.{workload}",
-        "--model",
-        model,
+    ]
+    if preset is not None:
+        cmd += ["--preset", preset]
+        if prompt_len is not None:
+            cmd += ["--prompt-len", str(prompt_len)]
+        if decode_len is not None:
+            cmd += ["--decode-len", str(decode_len)]
+    else:
+        cmd += ["--model", model or "mlp"]
+    cmd += [
         "--compile-mode",
         compile_mode,
         "--precision",
         precision,
-        "--batch-size",
-        str(batch_size),
+    ]
+    if batch_size is not None:
+        cmd += ["--batch-size", str(batch_size)]
+    cmd += [
         "--num-warmup-runs",
         str(num_warmup_runs),
         "--num-repeats",
@@ -71,6 +90,10 @@ def run_benchmark_subprocess(
     ]
     if steps_per_repeat is not None:
         cmd += ["--steps-per-repeat", str(steps_per_repeat)]
+    if distribution is not None:
+        cmd += ["--distribution", distribution]
+    if num_devices is not None:
+        cmd += ["--num-devices", str(num_devices)]
     subprocess.run(cmd, env=env, check=True)
 
 
@@ -108,6 +131,12 @@ def main(argv: list[str] | None = None) -> int:
             f"Unsupported backend '{unsupported[0]}'. "
             f"Choose from: {', '.join(SUPPORTED_BACKENDS)}."
         )
+    if args.num_devices is not None and args.distribution is None:
+        parser.error("--num-devices needs --distribution.")
+    if args.preset is not None and args.model is not None:
+        parser.error("Cannot specify both --model and --preset.")
+    if args.preset is not None and args.distribution is not None:
+        parser.error("--distribution is not supported yet with --preset.")
 
     failed_backends: list[str] = []
     for backend in backends:
@@ -128,6 +157,13 @@ def main(argv: list[str] | None = None) -> int:
             )
             failed_backends.append(backend)
             continue
+        if args.distribution is not None:
+            try:
+                backend_utils.check_distribution(backend, args.distribution)
+            except ValueError as exc:
+                print(exc, file=sys.stderr)
+                failed_backends.append(backend)
+                continue
         try:
             run_benchmark_subprocess(
                 workload=args.workload,
@@ -142,6 +178,11 @@ def main(argv: list[str] | None = None) -> int:
                 min_repeat_ms=args.min_repeat_ms,
                 source=args.source,
                 results_dir=args.results_dir,
+                distribution=args.distribution,
+                num_devices=args.num_devices,
+                preset=args.preset,
+                prompt_len=args.prompt_len,
+                decode_len=args.decode_len,
             )
         except subprocess.CalledProcessError as exc:
             print(
