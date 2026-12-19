@@ -439,6 +439,8 @@ class JaxAdapter(BackendAdapter):
         peaks = []
         try:
             for device in distribution.device_mesh.backend_mesh.devices.flat:
+                if getattr(device, "platform", None) not in ("gpu", "tpu"):
+                    return None
                 stats = device.memory_stats()
                 if not stats or "peak_bytes_in_use" not in stats:
                     return None
