@@ -9,6 +9,7 @@ class TensorFlowAdapter(base.BackendAdapter):
     name = "tensorflow"
     distribution_name = "tensorflow"
     supports_compile = True
+    supports_step_compile = True
     # Other PyPI names that provide the `tensorflow` module.
     alternate_distribution_names = (
         "tensorflow-cpu",
@@ -102,9 +103,18 @@ class TensorFlowAdapter(base.BackendAdapter):
     def make_compiled_inference_step(
         self, model: object
     ) -> Callable[[object], object]:
+        return self.make_compiled_step(
+            model, lambda x: model(x, training=False)
+        )
+
+    def make_compiled_step(
+        self,
+        model: object,
+        fn: Callable[..., object],
+        *,
+        donate_argnums: tuple[int, ...] = (),
+    ) -> Callable[..., object]:
+        del model, donate_argnums
         import tensorflow as tf
 
-        return tf.function(
-            lambda x: model(x, training=False),
-            jit_compile=False,
-        )
+        return tf.function(fn, jit_compile=False)

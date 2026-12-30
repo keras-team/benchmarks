@@ -1,9 +1,18 @@
-"""KerasHub CausalLM preset loading and KV-cache helpers."""
+"""KerasHub CausalLM preset loading, KV-cache helpers, and inference runner."""
 
+import datetime
 import inspect
+import platform
+import statistics
+import time
 import unittest.mock
+import uuid
+from collections.abc import Callable
 
 import numpy as np
+
+from keras_benchmarks import backend_utils
+from keras_benchmarks import results
 
 # Vision/audio-only CausalLM classes whose KV caches either include visual
 # tokens or bypass call_with_cache() inside _build_cache().
@@ -202,3 +211,223 @@ def build_prompt_ids(model: object, batch_size: int, prompt_len: int) -> object:
         1, max_token, size=(batch_size, prompt_len), dtype=np.int32
     )
     return keras.ops.convert_to_tensor(tokens, dtype="int32")
+
+
+def make_causal_lm_steps(
+    model: object,
+    backend: str,
+    compile_mode: str,
+) -> tuple[
+    Callable[[object, object], tuple[object, object]],
+    Callable[[object, object, object], tuple[object, object]],
+]:
+    """Build `(prefill_step, decode_step)` for a KerasHub CausalLM.
+
+    On backends that support buffer donation (such as JAX in compiled mode),
+    the input `cache` buffer may be donated; callers must use the returned
+    `next_cache` and not reuse the input `cache`.
+    """
+    # Lazy import: importing keras initializes KERAS_BACKEND.
+    import keras
+
+    ops = keras.ops
+
+    def _raw_prefill(
+        prompt_ids: object, cache: object
+    ) -> tuple[object, object]:
+        logits, _, next_cache = model.call_with_cache(
+            prompt_ids, cache, cache_update_index=0
+        )
+        next_token = ops.cast(ops.argmax(logits[:, -1:, :], axis=-1), "int32")
+        return next_token, next_cache
+
+    def _raw_decode(
+        token_ids: object,
+        cache: object,
+        cache_update_index: object,
+    ) -> tuple[object, object]:
+        logits, _, next_cache = model.call_with_cache(
+            token_ids, cache, cache_update_index=cache_update_index
+        )
+        next_token = ops.cast(ops.argmax(logits[:, -1:, :], axis=-1), "int32")
+        return next_token, next_cache
+
+    prefill_step = backend_utils.make_step(
+        model, _raw_prefill, backend, compile_mode, donate_argnums=(1,)
+    )
+    compiled_decode = backend_utils.make_step(
+        model, _raw_decode, backend, compile_mode, donate_argnums=(1,)
+    )
+
+    def _decode_step(
+        token_ids: object,
+        cache: object,
+        cache_update_index: object,
+    ) -> tuple[object, object]:
+        # Convert to an int32 tensor so compiled steps (notably tf.function)
+        # do not retrace when callers pass Python or NumPy ints.
+        cache_update_index = ops.convert_to_tensor(
+            cache_update_index, dtype="int32"
+        )
+        return compiled_decode(token_ids, cache, cache_update_index)
+
+    return prefill_step, _decode_step
+
+
+def run_preset_inference(
+    preset: str,
+    compile_mode: str,
+    precision: str,
+    batch_size: int,
+    num_warmup_runs: int,
+    num_repeats: int,
+    prompt_len: int,
+    decode_len: int,
+    source: str,
+) -> results.BenchmarkResult:
+    """Benchmark KV-cached prefill and decode for a KerasHub CausalLM preset."""
+    if compile_mode not in ("eager", "compiled"):
+        raise backend_utils.RunConfigError(
+            "compile_mode must be explicitly set to 'compiled' or 'eager'. "
+            f"Received: compile_mode={compile_mode!r}"
+        )
+    if prompt_len < 1:
+        raise backend_utils.RunConfigError(
+            f"prompt_len must be >= 1. Received: prompt_len={prompt_len}"
+        )
+    if decode_len < 1:
+        raise backend_utils.RunConfigError(
+            f"decode_len must be >= 1. Received: decode_len={decode_len}"
+        )
+
+    # Lazy import: importing keras initializes KERAS_BACKEND.
+    import keras
+
+    preset_name = preset.strip()
+    backend = keras.config.backend()
+    if compile_mode == "compiled" and not backend_utils.supports_step_compile(
+        backend
+    ):
+        raise backend_utils.RunConfigError(
+            f"compile_mode='compiled' is not supported for CausalLM on "
+            f"backend '{backend}'."
+        )
+
+    with backend_utils.dtype_policy_scope(precision):
+        model = load_preset_model(preset_name, precision)
+        max_length = prompt_len + decode_len
+        prompt_ids = build_prompt_ids(model, batch_size, prompt_len)
+        backend_utils.sync_backend(backend, prompt_ids)
+
+        prefill_fn, decode_fn = make_causal_lm_steps(
+            model, backend, compile_mode
+        )
+        decode_steps = decode_len - 1
+        decode_positions = [
+            keras.ops.convert_to_tensor(prompt_len + i, dtype="int32")
+            for i in range(decode_steps)
+        ]
+        if decode_positions:
+            backend_utils.sync_backend(backend, decode_positions)
+
+        compile_time_s: float | None = None
+        if compile_mode == "compiled":
+            empty_cache = allocate_empty_cache(model, batch_size, max_length)
+            backend_utils.sync_backend(backend, empty_cache)
+            compile_start = time.perf_counter()
+            first_tok, cache = prefill_fn(prompt_ids, empty_cache)
+            backend_utils.sync_backend(backend, (first_tok, cache))
+            if decode_steps > 0:
+                next_tok, cache = decode_fn(
+                    first_tok, cache, decode_positions[0]
+                )
+                backend_utils.sync_backend(backend, (next_tok, cache))
+                del next_tok
+            compile_time_s = round(time.perf_counter() - compile_start, 6)
+            del first_tok, cache, empty_cache
+
+        warmup_decode_steps = min(decode_steps, 2)
+        for _ in range(num_warmup_runs):
+            empty_cache = allocate_empty_cache(model, batch_size, max_length)
+            backend_utils.sync_backend(backend, empty_cache)
+            tok, cache = prefill_fn(prompt_ids, empty_cache)
+            backend_utils.sync_backend(backend, (tok, cache))
+            for pos in decode_positions[:warmup_decode_steps]:
+                tok, cache = decode_fn(tok, cache, pos)
+                backend_utils.launch_backend(backend, (tok, cache))
+            if warmup_decode_steps > 0:
+                backend_utils.sync_backend(backend, (tok, cache))
+            del tok, cache, empty_cache
+
+        ttft_ms_runs: list[float] = []
+        ms_per_step_runs: list[float] = []
+        for _ in range(num_repeats):
+            empty_cache = allocate_empty_cache(model, batch_size, max_length)
+            backend_utils.sync_backend(backend, empty_cache)
+
+            prefill_start = time.perf_counter()
+            tok, cache = prefill_fn(prompt_ids, empty_cache)
+            backend_utils.sync_backend(backend, (tok, cache))
+            ttft_ms_run = (time.perf_counter() - prefill_start) * 1000.0
+            ttft_ms_runs.append(ttft_ms_run)
+
+            if decode_steps > 0:
+                decode_start = time.perf_counter()
+                for pos in decode_positions:
+                    tok, cache = decode_fn(tok, cache, pos)
+                    backend_utils.launch_backend(backend, (tok, cache))
+                backend_utils.sync_backend(backend, (tok, cache))
+                decode_ms = (time.perf_counter() - decode_start) * 1000.0
+                ms_per_step_runs.append(round(decode_ms / decode_steps, 4))
+            else:
+                ms_per_step_runs.append(round(ttft_ms_run, 4))
+            del tok, cache, empty_cache
+
+    ttft_ms = round(statistics.median(ttft_ms_runs), 4)
+    ms_per_step = round(statistics.median(ms_per_step_runs), 4)
+    tokens_per_sec = (
+        round((batch_size * 1000.0) / ms_per_step, 4)
+        if ms_per_step > 0
+        else None
+    )
+    hw = backend_utils.get_hardware_metadata(backend)
+
+    return results.BenchmarkResult(
+        run_id=uuid.uuid4().hex[:8],
+        date=datetime.datetime.now(datetime.timezone.utc).isoformat(),
+        workload="inference",
+        keras_version=keras.__version__,
+        keras_hub_version=backend_utils.get_package_version("keras-hub"),
+        benchmarks_version=backend_utils.get_benchmarks_version(),
+        python_version=platform.python_version(),
+        backend=backend,
+        backend_plugin_version=backend_utils.get_backend_plugin_version(
+            backend
+        ),
+        backend_version=backend_utils.get_backend_version(backend),
+        compile_mode=compile_mode,
+        accelerator=str(hw["accelerator"]),
+        device_name=str(hw["device_name"]),
+        num_chips=int(hw["num_chips"]),
+        topology=str(hw["topology"]),
+        host_ram_gb=backend_utils.get_host_ram_gb(),
+        host_os=backend_utils.get_host_os(),
+        model=preset_name,
+        preset=preset_name,
+        task="text_generation",
+        precision=precision,
+        batch_size=batch_size,
+        prompt_len=prompt_len,
+        decode_len=decode_len,
+        num_warmup_runs=num_warmup_runs,
+        num_repeats=num_repeats,
+        steps_per_repeat=max(decode_steps, 1),
+        ms_per_step=ms_per_step,
+        ms_per_step_runs=ms_per_step_runs,
+        ttft_ms=ttft_ms,
+        tokens_per_sec=tokens_per_sec,
+        compile_time_s=compile_time_s,
+        device_peak_memory_gb=backend_utils.get_device_peak_memory_gb(backend),
+        host_peak_memory_gb=backend_utils.get_host_peak_memory_gb(),
+        source=source,
+    )

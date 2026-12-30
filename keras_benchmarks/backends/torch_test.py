@@ -252,3 +252,49 @@ def test_torch_output_device_does_not_load_keras(monkeypatch) -> None:
     assert [(name, d.type, d.index) for name, d in calls] == [
         ("cuda.synchronize", "cuda", 1),
     ]
+
+
+def test_make_step_torch_eager_and_compiled(monkeypatch) -> None:
+    no_grad_depth = 0
+    torch_compiles = 0
+
+    class FakeNoGrad:
+        def __enter__(self):
+            nonlocal no_grad_depth
+            no_grad_depth += 1
+
+        def __exit__(self, *_args):
+            nonlocal no_grad_depth
+            no_grad_depth -= 1
+
+    fake_torch = types.ModuleType("torch")
+    fake_torch.no_grad = FakeNoGrad
+
+    def fake_torch_compile(fn):
+        nonlocal torch_compiles
+        torch_compiles += 1
+
+        def wrapped(*args):
+            assert no_grad_depth > 0
+            return fn(*args)
+
+        return wrapped
+
+    fake_torch.compile = fake_torch_compile
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
+
+    def fn(a, b):
+        assert no_grad_depth > 0
+        return ("torch", a, b)
+
+    eager = backend_utils.make_step(object(), fn, "torch", "eager")
+    assert torch_compiles == 0
+    assert eager("p", "c") == ("torch", "p", "c")
+    assert no_grad_depth == 0
+
+    compiled = backend_utils.make_step(
+        object(), fn, "torch", "compiled", donate_argnums=(1,)
+    )
+    assert torch_compiles == 1
+    assert compiled("p", "c") == ("torch", "p", "c")
+    assert no_grad_depth == 0

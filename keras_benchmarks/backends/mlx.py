@@ -12,6 +12,7 @@ class MlxAdapter(base.BackendAdapter):
     module_name = "mlx.core"
     plugin_name = "keras-mlx"
     supports_compile = True
+    supports_step_compile = True
 
     @staticmethod
     def _is_gpu_device(mx: object) -> bool:
@@ -87,6 +88,18 @@ class MlxAdapter(base.BackendAdapter):
     def make_compiled_inference_step(
         self, model: object
     ) -> Callable[[object], object]:
+        return self.make_compiled_step(
+            model, lambda x: model(x, training=False)
+        )
+
+    def make_compiled_step(
+        self,
+        model: object,
+        fn: Callable[..., object],
+        *,
+        donate_argnums: tuple[int, ...] = (),
+    ) -> Callable[..., object]:
+        del model, donate_argnums
         import mlx.core as mx
 
-        return mx.compile(lambda x: model(x, training=False))
+        return mx.compile(fn)

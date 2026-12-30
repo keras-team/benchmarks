@@ -127,3 +127,29 @@ def test_mlx_launch_starts_each_output(monkeypatch) -> None:
     assert launched == ["out0", "out1"]
     # Eager backends compute each step as it is called.
     backend_utils.launch_backend("numpy", "out")
+
+
+def test_make_step_mlx_compiled(monkeypatch) -> None:
+    mlx_compiles = 0
+    mlx_pkg = types.ModuleType("mlx")
+    mlx_core = types.ModuleType("mlx.core")
+
+    def fake_mx_compile(fn):
+        nonlocal mlx_compiles
+        mlx_compiles += 1
+        return fn
+
+    mlx_core.compile = fake_mx_compile
+    mlx_pkg.core = mlx_core
+    monkeypatch.setitem(sys.modules, "mlx", mlx_pkg)
+    monkeypatch.setitem(sys.modules, "mlx.core", mlx_core)
+
+    step = backend_utils.make_step(
+        object(),
+        lambda a, b: ("mlx", a, b),
+        "mlx",
+        "compiled",
+        donate_argnums=(1,),
+    )
+    assert mlx_compiles == 1
+    assert step("p", "c") == ("mlx", "p", "c")

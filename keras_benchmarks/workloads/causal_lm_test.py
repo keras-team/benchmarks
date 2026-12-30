@@ -1,9 +1,13 @@
 import sys
+import time
 import types
 
+import numpy as np
 import pytest
 
+from keras_benchmarks import backend_utils
 from keras_benchmarks.workloads import causal_lm
+from keras_benchmarks.workloads import inference
 
 
 def test_resolve_causal_lm_class_skips_and_rejects_assistants() -> None:
@@ -336,3 +340,382 @@ def test_build_prompt_ids_rejects_missing_or_invalid_vocab_size(
     monkeypatch.setitem(sys.modules, "keras", types.ModuleType("keras"))
     with pytest.raises(ValueError, match="vocabulary size"):
         causal_lm.build_prompt_ids(model, batch_size=1, prompt_len=4)
+
+
+def test_make_causal_lm_steps_uses_keyword_index_and_converts_ints(
+    monkeypatch,
+) -> None:
+    class _FakeLogits:
+        def __init__(self, value: object) -> None:
+            self.value = value
+
+        def __getitem__(self, key: object) -> tuple[str, object, object]:
+            return ("slice", self.value, key)
+
+    converted: list[tuple[object, object]] = []
+
+    def fake_convert(val, dtype=None):
+        converted.append((val, dtype))
+        return ("tensor", val, dtype)
+
+    fake_keras = types.ModuleType("keras")
+    fake_keras.ops = types.SimpleNamespace(
+        argmax=lambda x, axis=-1: ("argmax", x, axis),
+        cast=lambda x, dtype: ("cast", x, dtype),
+        convert_to_tensor=fake_convert,
+    )
+    monkeypatch.setitem(sys.modules, "keras", fake_keras)
+
+    make_step_calls: list[tuple[str, str, tuple[int, ...]]] = []
+
+    def fake_make_step(model, fn, backend, compile_mode, *, donate_argnums=()):
+        del model
+        make_step_calls.append((backend, compile_mode, donate_argnums))
+        return fn
+
+    monkeypatch.setattr(backend_utils, "make_step", fake_make_step)
+
+    seen_calls: list[tuple[object, object, object]] = []
+
+    class FakeLM:
+        def call_with_cache(self, token_ids, cache, *, cache_update_index):
+            seen_calls.append((token_ids, cache, cache_update_index))
+            return _FakeLogits(token_ids), "h", ("cache", cache_update_index)
+
+    prefill, decode = causal_lm.make_causal_lm_steps(
+        FakeLM(), "tensorflow", "compiled"
+    )
+    assert make_step_calls == [
+        ("tensorflow", "compiled", (1,)),
+        ("tensorflow", "compiled", (1,)),
+    ]
+
+    tok, cache = prefill("prompt", "empty")
+    assert tok[0] == "cast"
+    assert cache == ("cache", 0)
+    assert converted == []
+
+    # Always convert cache_update_index to an int32 tensor before decode.
+    _, cache2 = decode(tok, cache, 5)
+    assert cache2 == ("cache", ("tensor", 5, "int32"))
+    _, cache3 = decode(tok, cache2, np.int64(6))
+    assert cache3 == ("cache", ("tensor", np.int64(6), "int32"))
+    _, cache4 = decode(tok, cache3, "preconverted_tensor")
+    assert cache4 == ("cache", ("tensor", "preconverted_tensor", "int32"))
+    assert converted == [
+        (5, "int32"),
+        (np.int64(6), "int32"),
+        ("preconverted_tensor", "int32"),
+    ]
+
+    # Models without a `cache_update_index` param (e.g. RWKV7) fail cleanly.
+    class FakeRWKV7:
+        def call_with_cache(self, token_ids, cache, compute_head=True):
+            return None, None, cache
+
+    rwkv_prefill, _ = causal_lm.make_causal_lm_steps(
+        FakeRWKV7(), "numpy", "eager"
+    )
+    with pytest.raises(TypeError, match="cache_update_index"):
+        rwkv_prefill("prompt", "empty")
+
+
+def test_make_causal_lm_steps_compiled_matches_eager_on_real_model() -> None:
+    keras_hub = pytest.importorskip("keras_hub")
+    import keras
+
+    if keras.config.backend() != "jax":
+        pytest.skip("requires KERAS_BACKEND=jax")
+
+    backbone = keras_hub.models.Gemma3Backbone(
+        vocabulary_size=64,
+        image_size=None,
+        num_layers=1,
+        num_query_heads=2,
+        num_key_value_heads=1,
+        hidden_dim=16,
+        intermediate_dim=32,
+        head_dim=8,
+        layer_types=["sliding_attention"],
+        sliding_window_size=8,
+        dtype="float32",
+    )
+    model = keras_hub.models.Gemma3CausalLM(
+        backbone=backbone, preprocessor=None
+    )
+    model.compile(sampler="greedy")
+    prompt = causal_lm.build_prompt_ids(model, batch_size=1, prompt_len=4)
+
+    def _run(mode: str) -> list[int]:
+        prefill, decode = causal_lm.make_causal_lm_steps(model, "jax", mode)
+        cache = causal_lm.allocate_empty_cache(model, 1, 8)
+        tok, cache = prefill(prompt, cache)
+        out = [int(np.asarray(tok)[0, 0])]
+        for pos in (4, 5):
+            tok, cache = decode(tok, cache, pos)
+            out.append(int(np.asarray(tok)[0, 0]))
+        return out
+
+    padded_prompt = keras.ops.pad(prompt, [[0, 0], [0, 3]])
+    padding_mask = keras.ops.convert_to_tensor(
+        [[True, True, True, True, False, False, False]]
+    )
+    generated = model.generate(
+        {"token_ids": padded_prompt, "padding_mask": padding_mask},
+        stop_token_ids=None,
+    )
+    expected = [int(x) for x in np.asarray(generated["token_ids"])[0, 4:]]
+    assert _run("compiled") == _run("eager") == expected
+
+
+def test_run_preset_inference_records_llm_metrics(monkeypatch) -> None:
+    counts = {"prefill": 0, "decode": 0, "launched": 0}
+    clock = 50.0
+    previous_policy = types.SimpleNamespace(compute_dtype="float32")
+    active_policy = {"policy": previous_policy}
+
+    def set_policy(policy: object) -> None:
+        if isinstance(policy, str):
+            policy = types.SimpleNamespace(compute_dtype=policy)
+        active_policy["policy"] = policy
+
+    fake_keras = types.ModuleType("keras")
+    fake_keras.__version__ = "3.16.0"
+    fake_keras.config = types.SimpleNamespace(
+        backend=lambda: "jax",
+        set_dtype_policy=set_policy,
+        dtype_policy=lambda: active_policy["policy"],
+    )
+    fake_keras.ops = types.SimpleNamespace(
+        convert_to_tensor=lambda x, dtype="int32": ("tensor", x, dtype)
+    )
+    monkeypatch.setitem(sys.modules, "keras", fake_keras)
+    monkeypatch.setattr(
+        causal_lm, "load_preset_model", lambda _preset, _prec: object()
+    )
+    monkeypatch.setattr(
+        causal_lm,
+        "build_prompt_ids",
+        lambda _model, batch_size, prompt_len: (
+            "prompt",
+            batch_size,
+            prompt_len,
+        ),
+    )
+    monkeypatch.setattr(
+        causal_lm,
+        "allocate_empty_cache",
+        lambda _model, batch_size, max_len: ("cache", batch_size, max_len),
+    )
+
+    def fake_prefill(_p, _c):
+        nonlocal clock
+        counts["prefill"] += 1
+        clock += 0.025
+        return "tok0", "cache0"
+
+    def fake_decode(_t, _c, pos):
+        nonlocal clock
+        counts["decode"] += 1
+        clock += 0.010
+        return ("tok", pos), ("cache", pos)
+
+    monkeypatch.setattr(
+        causal_lm,
+        "make_causal_lm_steps",
+        lambda _model, _backend, _mode: (fake_prefill, fake_decode),
+    )
+    monkeypatch.setattr(backend_utils, "sync_backend", lambda *_args: None)
+
+    def fake_launch(_backend, _out):
+        counts["launched"] += 1
+
+    monkeypatch.setattr(backend_utils, "launch_backend", fake_launch)
+    monkeypatch.setattr(
+        backend_utils,
+        "get_package_version",
+        lambda pkg: "0.34.1" if pkg == "keras-hub" else None,
+    )
+    monkeypatch.setattr(
+        backend_utils,
+        "get_hardware_metadata",
+        lambda _backend: {
+            "accelerator": "CPU",
+            "device_name": "Apple M3 Pro",
+            "num_chips": 1,
+            "topology": "1x1",
+        },
+    )
+    monkeypatch.setattr(
+        backend_utils, "get_device_peak_memory_gb", lambda _backend: None
+    )
+    monkeypatch.setattr(backend_utils, "get_host_peak_memory_gb", lambda: 1.2)
+    monkeypatch.setattr(time, "perf_counter", lambda: clock)
+
+    result = inference.run_inference(
+        preset="gemma4_2b",
+        compile_mode="compiled",
+        precision="bfloat16",
+        batch_size=2,
+        prompt_len=16,
+        decode_len=5,
+        num_warmup_runs=1,
+        num_repeats=2,
+    )
+    # 1 compile + 1 warmup + 2 repeats = 4 prefills.
+    assert counts["prefill"] == 4
+    # 1 compile + 2 warmup + 2 * 4 timed = 11 decodes.
+    assert counts["decode"] == 11
+    # 2 warmup + 2 * 4 timed = 10 launches.
+    assert counts["launched"] == 10
+    assert result.model == "gemma4_2b"
+    assert result.preset == "gemma4_2b"
+    assert result.task == "text_generation"
+    assert result.keras_hub_version == "0.34.1"
+    assert result.batch_size == 2
+    assert result.prompt_len == 16
+    assert result.decode_len == 5
+    assert result.steps_per_repeat == 4
+    assert result.ttft_ms == 25.0
+    assert result.ms_per_step == 10.0
+    assert result.ms_per_step_runs == [10.0, 10.0]
+    assert result.tokens_per_sec == 200.0
+    assert result.compile_time_s == 0.035
+    assert active_policy["policy"] is previous_policy
+
+
+def test_run_preset_inference_restores_dtype_policy_on_error(
+    monkeypatch,
+) -> None:
+    previous_policy = types.SimpleNamespace(compute_dtype="float32")
+    active_policy = {"policy": previous_policy}
+
+    def set_policy(policy: object) -> None:
+        if isinstance(policy, str):
+            policy = types.SimpleNamespace(compute_dtype=policy)
+        active_policy["policy"] = policy
+
+    fake_keras = types.ModuleType("keras")
+    fake_keras.config = types.SimpleNamespace(
+        backend=lambda: "jax",
+        set_dtype_policy=set_policy,
+        dtype_policy=lambda: active_policy["policy"],
+    )
+    monkeypatch.setitem(sys.modules, "keras", fake_keras)
+
+    def fail_load(_preset: str, _precision: str) -> object:
+        assert active_policy["policy"].compute_dtype == "bfloat16"
+        raise RuntimeError("load failed")
+
+    monkeypatch.setattr(causal_lm, "load_preset_model", fail_load)
+    with pytest.raises(RuntimeError, match="load failed"):
+        causal_lm.run_preset_inference(
+            preset="gemma4_2b",
+            compile_mode="eager",
+            precision="bfloat16",
+            batch_size=1,
+            num_warmup_runs=1,
+            num_repeats=1,
+            prompt_len=4,
+            decode_len=4,
+            source="community",
+        )
+    assert active_policy["policy"] is previous_policy
+
+
+def test_run_preset_inference_rejects_invalid_or_unsupported_compile_mode(
+    monkeypatch,
+) -> None:
+    fake_keras = types.ModuleType("keras")
+    fake_keras.config = types.SimpleNamespace(backend=lambda: "openvino")
+    monkeypatch.setitem(sys.modules, "keras", fake_keras)
+    monkeypatch.setattr(
+        causal_lm,
+        "load_preset_model",
+        lambda *_args: pytest.fail("should fail before loading model"),
+    )
+
+    with pytest.raises(backend_utils.RunConfigError, match="compile_mode"):
+        causal_lm.run_preset_inference(
+            preset="gemma3_1b",
+            compile_mode="invalid",
+            precision="float32",
+            batch_size=1,
+            num_warmup_runs=1,
+            num_repeats=1,
+            prompt_len=4,
+            decode_len=4,
+            source="community",
+        )
+    with pytest.raises(backend_utils.RunConfigError, match="openvino"):
+        causal_lm.run_preset_inference(
+            preset="gemma3_1b",
+            compile_mode="compiled",
+            precision="float32",
+            batch_size=1,
+            num_warmup_runs=1,
+            num_repeats=1,
+            prompt_len=4,
+            decode_len=4,
+            source="community",
+        )
+
+
+def test_preset_runner_matches_generate_step_tokens() -> None:
+    keras_hub = pytest.importorskip("keras_hub")
+    import keras
+
+    with backend_utils.dtype_policy_scope("float32"):
+        backbone = keras_hub.models.Gemma3Backbone(
+            vocabulary_size=64,
+            image_size=None,
+            num_layers=2,
+            num_query_heads=2,
+            num_key_value_heads=1,
+            hidden_dim=32,
+            intermediate_dim=64,
+            head_dim=16,
+            layer_types=["sliding_attention", "full_attention"],
+            sliding_window_size=16,
+            dtype="float32",
+        )
+        model = keras_hub.models.Gemma3CausalLM(
+            backbone=backbone, preprocessor=None
+        )
+        model.compile(sampler="greedy")
+
+        prompt_len = 4
+        decode_len = 6
+        max_len = prompt_len + decode_len
+        prompt_np = np.array([[1, 2, 3, 4]], dtype=np.int32)
+        padded_np = np.pad(prompt_np, ((0, 0), (0, decode_len)))
+        mask_np = np.array(
+            [[True] * prompt_len + [False] * decode_len], dtype=bool
+        )
+
+        gen_out = model.generate_step(
+            {
+                "token_ids": keras.ops.convert_to_tensor(padded_np),
+                "padding_mask": keras.ops.convert_to_tensor(mask_np),
+            },
+            stop_token_ids=None,
+        )
+        expected_tokens = np.asarray(gen_out["token_ids"])[
+            0, prompt_len:
+        ].tolist()
+
+        backend = keras.config.backend()
+        prefill_fn, decode_fn = causal_lm.make_causal_lm_steps(
+            model, backend, "eager"
+        )
+        empty_cache = causal_lm.allocate_empty_cache(model, 1, max_len)
+        tok, cache = prefill_fn(
+            keras.ops.convert_to_tensor(prompt_np), empty_cache
+        )
+        generated = [int(np.asarray(tok)[0, 0])]
+        for step in range(decode_len - 1):
+            pos = keras.ops.convert_to_tensor(prompt_len + step, dtype="int32")
+            tok, cache = decode_fn(tok, cache, pos)
+            generated.append(int(np.asarray(tok)[0, 0]))
+
+    assert generated == expected_tokens

@@ -1,3 +1,4 @@
+import contextlib
 import os
 import pathlib
 import platform
@@ -5,6 +6,7 @@ import subprocess
 import sys
 import tomllib
 from collections.abc import Callable
+from collections.abc import Iterator
 
 import keras_benchmarks
 from keras_benchmarks import backends
@@ -112,6 +114,23 @@ def get_host_peak_memory_gb() -> float | None:
     return round((max_rss * 1024) / (1024**3), 4)
 
 
+@contextlib.contextmanager
+def dtype_policy_scope(precision: str) -> Iterator[None]:
+    """Set the global Keras dtype policy and restore it on exit."""
+    # Lazy import: importing keras initializes KERAS_BACKEND.
+    import keras
+
+    previous = keras.config.dtype_policy()
+    try:
+        keras.config.set_dtype_policy(precision)
+    except ValueError as exc:
+        raise RunConfigError(str(exc)) from exc
+    try:
+        yield
+    finally:
+        keras.config.set_dtype_policy(previous)
+
+
 def get_backend_version(backend: str) -> str:
     return backends.get_adapter(backend).get_backend_version()
 
@@ -149,6 +168,10 @@ def supports_compile(backend: str) -> bool:
     return backends.get_adapter(backend).supports_compile
 
 
+def supports_step_compile(backend: str) -> bool:
+    return backends.get_adapter(backend).supports_step_compile
+
+
 def make_inference_step(
     model: object,
     backend: str,
@@ -156,6 +179,19 @@ def make_inference_step(
 ) -> Callable[[object], object]:
     return backends.get_adapter(backend).make_inference_step(
         model, compile_mode
+    )
+
+
+def make_step(
+    model: object,
+    fn: Callable[..., object],
+    backend: str,
+    compile_mode: str,
+    *,
+    donate_argnums: tuple[int, ...] = (),
+) -> Callable[..., object]:
+    return backends.get_adapter(backend).make_step(
+        model, fn, compile_mode, donate_argnums=donate_argnums
     )
 
 

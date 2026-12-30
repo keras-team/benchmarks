@@ -272,3 +272,25 @@ def test_tensorflow_compiled_step_uses_tf_function_without_xla(
     )
     assert tf_function_kwargs == [{"jit_compile": False}]
     assert step("x_in") == ("tf_out", "x_in", False)
+
+
+def test_make_step_tensorflow_compiled(monkeypatch) -> None:
+    tf_kwargs: list[dict[str, object]] = []
+    fake_tf = types.ModuleType("tensorflow")
+
+    def fake_tf_fn(fn, **kwargs):
+        tf_kwargs.append(kwargs)
+        return fn
+
+    fake_tf.function = fake_tf_fn
+    monkeypatch.setitem(sys.modules, "tensorflow", fake_tf)
+
+    step = backend_utils.make_step(
+        object(),
+        lambda a, b: ("tf", a, b),
+        "tensorflow",
+        "compiled",
+        donate_argnums=(1,),
+    )
+    assert tf_kwargs == [{"jit_compile": False}]
+    assert step("p", "c") == ("tf", "p", "c")

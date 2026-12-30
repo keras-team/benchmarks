@@ -25,6 +25,7 @@ class TorchAdapter(base.BackendAdapter):
     name = "torch"
     distribution_name = "torch"
     supports_compile = True
+    supports_step_compile = True
 
     @staticmethod
     def _device(output: object = None) -> object:
@@ -125,5 +126,35 @@ class TorchAdapter(base.BackendAdapter):
         def _torch_compiled(x: object) -> object:
             with torch.no_grad():
                 return compiled_model(x, training=False)
+
+        return _torch_compiled
+
+    def make_eager_step(
+        self, model: object, fn: Callable[..., object]
+    ) -> Callable[..., object]:
+        del model
+        import torch
+
+        def _torch_eager(*args: object) -> object:
+            with torch.no_grad():
+                return fn(*args)
+
+        return _torch_eager
+
+    def make_compiled_step(
+        self,
+        model: object,
+        fn: Callable[..., object],
+        *,
+        donate_argnums: tuple[int, ...] = (),
+    ) -> Callable[..., object]:
+        del model, donate_argnums
+        import torch
+
+        compiled_fn = torch.compile(fn)
+
+        def _torch_compiled(*args: object) -> object:
+            with torch.no_grad():
+                return compiled_fn(*args)
 
         return _torch_compiled
