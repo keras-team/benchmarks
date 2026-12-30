@@ -9,6 +9,7 @@ class JaxAdapter(base.BackendAdapter):
     name = "jax"
     distribution_name = "jax"
     supports_compile = True
+    supports_step_compile = True
     supported_distributions = base.SUPPORTED_DISTRIBUTIONS
 
     @staticmethod
@@ -146,3 +147,41 @@ class JaxAdapter(base.BackendAdapter):
             return y
 
         return lambda x: _jax_step(trainable_vars, non_trainable_vars, x)
+
+    def make_compiled_step(
+        self,
+        model: object,
+        fn: Callable[..., object],
+        *,
+        donate_argnums: tuple[int, ...] = (),
+    ) -> Callable[..., object]:
+        import jax
+
+        import keras
+
+        trainable_vars = [v.value for v in model.trainable_variables]
+        non_trainable_vars = [v.value for v in model.non_trainable_variables]
+
+        def _state_mapping(
+            t_vars: list[object], nt_vars: list[object]
+        ) -> list[tuple[object, object]]:
+            return list(zip(model.trainable_variables, t_vars)) + list(
+                zip(model.non_trainable_variables, nt_vars)
+            )
+
+        def _jax_step(t_vars, nt_vars, *args):
+            with keras.StatelessScope(
+                state_mapping=_state_mapping(t_vars, nt_vars)
+            ):
+                return fn(*args)
+
+        # Two leading arguments (t_vars, nt_vars) are prepended.
+        shifted_donate = tuple(idx + 2 for idx in donate_argnums)
+        if shifted_donate:
+            compiled_step = jax.jit(_jax_step, donate_argnums=shifted_donate)
+        else:
+            compiled_step = jax.jit(_jax_step)
+
+        return lambda *args: compiled_step(
+            trainable_vars, non_trainable_vars, *args
+        )

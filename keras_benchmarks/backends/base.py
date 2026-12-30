@@ -63,6 +63,8 @@ class BackendAdapter:
     plugin_name: str | None = None
     # Whether the backend supports compiled execution mode.
     supports_compile: bool = False
+    # Whether the backend supports compiling arbitrary step callables.
+    supports_step_compile: bool = False
     # Names from SUPPORTED_DISTRIBUTIONS the backend can run.
     supported_distributions: tuple[str, ...] = ()
 
@@ -151,6 +153,42 @@ class BackendAdapter:
         if compile_mode == "eager":
             return self.make_eager_inference_step(model)
         return self.make_compiled_inference_step(model)
+
+    def make_eager_step(
+        self, model: object, fn: Callable[..., object]
+    ) -> Callable[..., object]:
+        del model
+        return fn
+
+    def make_compiled_step(
+        self,
+        model: object,
+        fn: Callable[..., object],
+        *,
+        donate_argnums: tuple[int, ...] = (),
+    ) -> Callable[..., object]:
+        del model, fn, donate_argnums
+        raise ValueError(
+            f"compile_mode='compiled' is not supported for step functions on "
+            f"backend '{self.name}'."
+        )
+
+    def make_step(
+        self,
+        model: object,
+        fn: Callable[..., object],
+        compile_mode: str,
+        *,
+        donate_argnums: tuple[int, ...] = (),
+    ) -> Callable[..., object]:
+        if compile_mode not in ("eager", "compiled"):
+            raise ValueError(
+                f"Unsupported compile_mode '{compile_mode}'. "
+                "Expected 'eager' or 'compiled'."
+            )
+        if compile_mode == "eager":
+            return self.make_eager_step(model, fn)
+        return self.make_compiled_step(model, fn, donate_argnums=donate_argnums)
 
     def check_distribution(self, distribution: str) -> None:
         if distribution not in SUPPORTED_DISTRIBUTIONS:

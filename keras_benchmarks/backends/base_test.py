@@ -192,3 +192,28 @@ def test_make_distribution_reports_a_device_listing_failure(
         backend_utils.RunConfigError, match="Unable to initialize backend 'tpu'"
     ):
         backend_utils.make_distribution("jax", "data_parallel")
+
+
+def test_supports_step_compile() -> None:
+    for backend in ("jax", "tensorflow", "torch", "mlx"):
+        assert backend_utils.supports_step_compile(backend) is True
+    for backend in ("numpy", "openvino", "paddle", "unknown_be"):
+        assert backend_utils.supports_step_compile(backend) is False
+
+
+def test_make_step_rejects_invalid_and_unsupported() -> None:
+    with pytest.raises(ValueError, match="Unsupported compile_mode"):
+        backend_utils.make_step(object(), lambda x: x, "jax", "invalid")
+
+    for backend in ("numpy", "openvino", "paddle"):
+        with pytest.raises(ValueError, match="not supported"):
+            backend_utils.make_step(object(), lambda x: x, backend, "compiled")
+
+
+def test_make_step_default_eager() -> None:
+    def fn(a, b):
+        return (a, b)
+
+    step = backend_utils.make_step(object(), fn, "numpy", "eager")
+    assert step is fn
+    assert step("x", "y") == ("x", "y")
